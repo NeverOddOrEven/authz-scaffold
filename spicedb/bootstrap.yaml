@@ -1,0 +1,133 @@
+# SpiceDB bootstrap file — loaded via `zed import`.
+#
+# This is the single source of truth for the demo's schema AND seed
+# relationships. The `spicedb-bootstrap` service in docker-compose.yml runs
+# `zed import /data/bootstrap.yaml` against the SpiceDB gRPC port once the
+# server is healthy.
+#
+# If you edit this file, re-run:
+#   docker compose up --build spicedb-bootstrap
+# and the schema + relationships will be rewritten in place.
+
+schema: |-
+  // ============================================================
+  // SpiceDB schema for the authz-poc document-sharing demo
+  // ============================================================
+  //
+  // Grammar crash course:
+  //   definition   declares an object type (think "class")
+  //   relation     a typed edge from this object to some subject
+  //   permission   a computed boolean over relations (the thing apps `Check`)
+  //   +  -  &      permission operators: union, exclusion, intersection
+  //   X->Y         "walk relation X, then ask that target for permission Y"
+  //   user | group#member   a relation can accept multiple subject types,
+  //                         including "subject sets" (members of a group)
+
+  // Users are the principals. SpiceDB doesn't care where they come from —
+  // in this demo they map to Entra OIDC subjects (see app-server).
+  definition user {}
+
+  // Groups let you hand permissions to a set of users at once. A group can
+  // contain users OR other groups (self-referential subject set), which
+  // gives you unlimited nesting for free.
+  definition group {
+    relation member: user | group#member
+  }
+
+  // An organization anchors membership and governs who is an admin.
+  // Membership is used as a subject set ("everyone in acme") later on.
+  definition organization {
+    relation admin:  user
+    relation member: user | group#member
+
+    permission administer = admin
+    permission view       = admin + member   // admins are members too
+  }
+
+  // A folder groups documents and anchors permissions that all documents
+  // inside it can inherit via the `folder->...` arrows below.
+  definition folder {
+    // Every folder is owned by exactly one organization. This edge is what
+    // lets us write `organization->admin` to reach the owning org.
+    relation organization: organization
+
+    // Direct role grants on the folder itself.
+    relation owner:  user
+    relation editor: user | group#member
+
+    // `viewer` accepts an `organization#member` subject set too — that's
+    // how we make a folder "visible to every member of the org" with a
+    // single relationship, without having to list each user.
+    relation viewer: user | group#member | organization#member
+
+    // `->` is an arrow. `organization->admin` reads as "the `admin`
+    // relation on the organization this folder belongs to". Any org-admin
+    // therefore gets `manage` on every folder in their org, for free.
+    permission manage = owner + organization->admin
+
+    // Unions flow downward: anyone who can `manage` can `edit`, anyone
+    // who can `edit` can `view`. Notice we did NOT add an arrow to
+    // `organization->member` here — org members don't auto-see every
+    // folder; they only see folders where the `viewer` relation includes
+    // the `organization#member` subject set (see `public-docs` below).
+    permission edit = manage + editor
+    permission view = edit + viewer
+  }
+
+  // Documents are the leaf resources users actually act on. Their
+  // permissions are structurally identical to folder's, but with arrows
+  // pointing at the parent folder. That's where "inheritance" comes from.
+  definition document {
+    relation folder: folder
+
+    relation owner:  user
+    relation editor: user | group#member
+    relation viewer: user | group#member
+
+    // A document owner, plus anyone who can manage the parent folder.
+    permission manage = owner + folder->manage
+    // A direct editor, plus anyone who can edit the parent folder.
+    permission edit   = manage + editor + folder->edit
+    // A direct viewer, plus anyone who can view the parent folder.
+    permission view   = edit   + viewer + folder->view
+  }
+
+# ============================================================
+# Seed relationships — the "graph" SpiceDB stores
+# ============================================================
+#
+# Syntax: <resource_type>:<resource_id>#<relation>@<subject_type>:<subject_id>[#<subject_relation>]
+#
+# Cast of characters:
+#   alice  — org admin (god-mode across everything)
+#   bob    — org member; in group `eng-team` → editor on folder:engineering
+#   carol  — org member; direct viewer on folder:engineering,
+#            direct editor on document:launch-plan (doc-level override)
+#   dave   — org member; sees only public-docs (no engineering access)
+#   eve    — NOT in the org; every check denies
+# The cast of characters and what each tuple is teaching is documented
+# under "Seed relationships" above. `zed import` parses every non-blank
+# line of this block as a relationship — no inline comments allowed.
+relationships: |-
+  organization:acme#admin@user:alice
+  organization:acme#member@user:bob
+  organization:acme#member@user:carol
+  organization:acme#member@user:dave
+  group:eng-team#member@user:bob
+  folder:engineering#organization@organization:acme
+  folder:engineering#owner@user:alice
+  folder:engineering#editor@group:eng-team#member
+  folder:engineering#viewer@user:carol
+  folder:public-docs#organization@organization:acme
+  folder:public-docs#owner@user:alice
+  folder:public-docs#viewer@organization:acme#member
+  document:roadmap#folder@folder:engineering
+  document:launch-plan#folder@folder:engineering
+  document:launch-plan#editor@user:carol
+  document:handbook#folder@folder:public-docs
+  document:press-release#folder@folder:public-docs
+
+# `zed import` also accepts a `validationTuples` array for assertions.
+# These are run as sanity checks right after import so a bad schema
+# change breaks loudly. Uncomment to enable.
+# validationTuples: []

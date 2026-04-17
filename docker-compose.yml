@@ -1,0 +1,90 @@
+name: authz-poc
+
+# ─── Services ──────────────────────────────────────────────────────────
+# spicedb             the permissions DB itself (gRPC on :50051)
+# spicedb-bootstrap   one-off container that loads schema + seed rels
+# authz-server        Node/Express wrapper exposing REST /check etc.
+# app-server          Next.js 15 demo app on :3000
+# ───────────────────────────────────────────────────────────────────────
+# For a schema playground UI, use https://play.authzed.com and paste the
+# schema from spicedb/bootstrap.yaml. Authzed doesn't publish a public
+# container for the playground.
+
+services:
+  spicedb:
+    image: authzed/spicedb:latest
+    command:
+      - "serve"
+      - "--grpc-preshared-key=authz-poc-key"
+      - "--datastore-engine=memory"
+    ports:
+      - "50051:50051"
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=127.0.0.1:50051"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 1s
+
+  spicedb-bootstrap:
+    # Runs once — writes the schema and seed relationships from
+    # ./spicedb/bootstrap.yaml using the `zed` CLI. Exits 0 on success.
+    # Re-run with `docker compose up --build spicedb-bootstrap`.
+    image: authzed/zed:latest
+    depends_on:
+      spicedb:
+        condition: service_healthy
+    volumes:
+      - ./spicedb:/data:ro
+    entrypoint: ["zed"]
+    command:
+      - "--endpoint=spicedb:50051"
+      - "--insecure"
+      - "--token=authz-poc-key"
+      - "import"
+      - "/data/bootstrap.yaml"
+    restart: "no"
+
+  # The Authzed playground isn't published as a public Docker image; use the
+  # hosted one at https://play.authzed.com and paste the schema from
+  # spicedb/bootstrap.yaml when you want to experiment visually.
+
+  authz-server:
+    build:
+      context: ./authz-server
+    environment:
+      SPICEDB_ENDPOINT: "spicedb:50051"
+      SPICEDB_TOKEN: "authz-poc-key"
+      SPICEDB_INSECURE: "true"
+      PORT: "4000"
+      # Every check in this demo is scoped to a single org. In a real app
+      # you'd resolve the org from the request (tenant header, subdomain…).
+      ORG_ID: "acme"
+    ports:
+      - "4000:4000"
+    depends_on:
+      spicedb:
+        condition: service_healthy
+      spicedb-bootstrap:
+        condition: service_completed_successfully
+
+  app-server:
+    build:
+      context: ./app-server
+    environment:
+      AUTHZ_SERVER_URL: "http://authz-server:4000"
+      # Auth.js v5 needs a secret — this is dev-only. Rotate for prod.
+      AUTH_SECRET: "dev-only-change-me-8chars-minimum"
+      AUTH_TRUST_HOST: "true"
+      NEXTAUTH_URL: "http://localhost:3000"
+      # Leave Entra vars blank in dev; the app falls through to the
+      # "pick a seeded user" credentials provider. Fill them in to test
+      # the real Entra OIDC flow end-to-end.
+      AUTH_MICROSOFT_ENTRA_ID_ID: ""
+      AUTH_MICROSOFT_ENTRA_ID_SECRET: ""
+      AUTH_MICROSOFT_ENTRA_ID_ISSUER: ""
+      APP_ENV: "development"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - authz-server
